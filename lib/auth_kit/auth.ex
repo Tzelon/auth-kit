@@ -278,20 +278,35 @@ defmodule AuthKit.Auth do
   @doc """
   Confirms the email by consuming a `"confirm"` token.
 
-  Calls `confirm_user_email/1`. On an unconfirmed account that also
-  removes the password and every token. An already confirmed account
-  keeps its password; only the used token is deleted.
+  Pass `session_user: user` when the confirming request already holds that
+  user's session. On an unconfirmed account this keeps the password and
+  existing sessions, and deletes every `"confirm"` token for the user.
+
+  Without a matching session (`:session_user` omitted, `nil`, or a
+  different user), an unconfirmed account is confirmed with
+  `confirm_user_email/1`, which removes the password and every token.
+  An already confirmed account keeps its password; only the used token
+  is deleted.
   """
-  def verify_confirm_token(token) do
+  def verify_confirm_token(token, opts \\ []) do
     with {:ok, query} <- UserToken.verify_email_token_query(token, "confirm"),
          {user, token_record} <- Repo.one(query) do
-      result = confirm_user_email(user)
+      session_user = Keyword.get(opts, :session_user)
 
-      # Unconfirmed accounts have every token deleted inside
-      # confirm_user_email/1. Confirmed accounts are left as they are.
-      if user.email_confirmed_at, do: Repo.delete!(token_record)
+      same_session? =
+        is_struct(session_user, @user) and not is_nil(user.id) and session_user.id == user.id
 
-      result
+      cond do
+        user.email_confirmed_at ->
+          Repo.delete!(token_record)
+          {:ok, user, []}
+
+        same_session? ->
+          confirm_user_email_keeping_credentials(user)
+
+        true ->
+          confirm_user_email(user)
+      end
     else
       _ -> {:error, :invalid_token}
     end
@@ -372,6 +387,21 @@ defmodule AuthKit.Auth do
   end
 
   def confirm_user_email(user) when is_struct(user, @user), do: {:ok, user, []}
+
+  defp confirm_user_email_keeping_credentials(user) when is_struct(user, @user) do
+    now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+    case Ecto.Multi.new()
+         |> Ecto.Multi.update(:user, change(user, email_confirmed_at: now))
+         |> Ecto.Multi.delete_all(
+           :confirm_tokens,
+           UserToken.by_user_and_contexts_query(user, ["confirm"])
+         )
+         |> Repo.transaction() do
+      {:ok, %{user: user}} -> {:ok, user, []}
+      {:error, _op, reason, _changes} -> {:error, reason}
+    end
+  end
 
   @doc """
   Gets the user linked to the given provider identity, such as a
