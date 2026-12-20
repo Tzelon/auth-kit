@@ -52,4 +52,91 @@ defmodule AuthKit.EmailConfirmationTest do
     conn = SignUp.confirm_email(build_conn(), %{"token" => token})
     assert redirected_to(conn) == "/users/log-in?error=INVALID_TOKEN"
   end
+
+  test "confirming with the same user's session keeps the password and sessions" do
+    {user, password} = Fixtures.user_with_password_fixture()
+    session = Auth.generate_session_token(user)
+    confirm_token = Auth.generate_email_token(user, "confirm")
+    earlier_confirm = Auth.generate_email_token(user, "confirm")
+
+    assert {:ok, confirmed, []} = Auth.verify_confirm_token(confirm_token, session_user: user)
+    assert confirmed.id == user.id
+    assert confirmed.email_confirmed_at
+
+    identity = Repo.get_by!(Identity, user_id: user.id, provider: "credential")
+    assert Auth.valid_password?(identity, password)
+    assert Auth.fetch_user_by_session_token(session).id == user.id
+
+    assert {:error, :invalid_token} = Auth.verify_confirm_token(confirm_token)
+    assert {:error, :invalid_token} = Auth.verify_confirm_token(earlier_confirm)
+  end
+
+  test "confirming with a different user's session drops the password and expires sessions" do
+    {user, _password} = Fixtures.user_with_password_fixture()
+    {other_user, _other_password} = Fixtures.user_with_password_fixture()
+    session = Auth.generate_session_token(user)
+    confirm_token = Auth.generate_email_token(user, "confirm")
+
+    assert {:ok, confirmed, expired} =
+             Auth.verify_confirm_token(confirm_token, session_user: other_user)
+
+    assert confirmed.email_confirmed_at
+    refute Repo.get_by(Identity, user_id: user.id, provider: "credential")
+    refute Auth.fetch_user_by_session_token(session)
+    assert Enum.any?(expired, &(&1.context == "session"))
+  end
+
+  test "confirming without a matching session drops the password and expires sessions" do
+    {user, _password} = Fixtures.user_with_password_fixture()
+    session = Auth.generate_session_token(user)
+    confirm_token = Auth.generate_email_token(user, "confirm")
+
+    assert {:ok, confirmed, expired} = Auth.verify_confirm_token(confirm_token)
+    assert confirmed.email_confirmed_at
+    refute Repo.get_by(Identity, user_id: user.id, provider: "credential")
+    refute Auth.fetch_user_by_session_token(session)
+    assert Enum.any?(expired, &(&1.context == "session"))
+
+    {nil_session_user, _password} = Fixtures.user_with_password_fixture()
+    nil_session = Auth.generate_session_token(nil_session_user)
+    nil_token = Auth.generate_email_token(nil_session_user, "confirm")
+
+    assert {:ok, confirmed, expired} =
+             Auth.verify_confirm_token(nil_token, session_user: nil)
+
+    assert confirmed.email_confirmed_at
+    refute Repo.get_by(Identity, user_id: nil_session_user.id, provider: "credential")
+    refute Auth.fetch_user_by_session_token(nil_session)
+    assert Enum.any?(expired, &(&1.context == "session"))
+  end
+
+  test "confirming an already confirmed user with a session keeps the password and sessions" do
+    {user, password} = Fixtures.confirmed_user_with_password_fixture()
+    confirmed_at = user.email_confirmed_at
+    session = Auth.generate_session_token(user)
+    token = Auth.generate_email_token(user, "confirm")
+
+    assert {:ok, confirmed, []} = Auth.verify_confirm_token(token, session_user: user)
+    assert confirmed.email_confirmed_at == confirmed_at
+
+    identity = Repo.get_by!(Identity, user_id: user.id, provider: "credential")
+    assert Auth.valid_password?(identity, password)
+    assert Auth.fetch_user_by_session_token(session).id == user.id
+    assert {:error, :invalid_token} = Auth.verify_confirm_token(token)
+  end
+
+  test "confirming an already confirmed user without a session keeps the password and sessions" do
+    {user, password} = Fixtures.confirmed_user_with_password_fixture()
+    confirmed_at = user.email_confirmed_at
+    session = Auth.generate_session_token(user)
+    token = Auth.generate_email_token(user, "confirm")
+
+    assert {:ok, confirmed, []} = Auth.verify_confirm_token(token, session_user: nil)
+    assert confirmed.email_confirmed_at == confirmed_at
+
+    identity = Repo.get_by!(Identity, user_id: user.id, provider: "credential")
+    assert Auth.valid_password?(identity, password)
+    assert Auth.fetch_user_by_session_token(session).id == user.id
+    assert {:error, :invalid_token} = Auth.verify_confirm_token(token)
+  end
 end
